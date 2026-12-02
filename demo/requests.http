@@ -1,0 +1,168 @@
+# =============================================================================
+# Root-rotation drill — manual request sequence
+#
+# Runnable with the VS Code "REST Client" extension or JetBrains HTTP Client.
+# Equivalent curl commands are shown as comments.  Default base URLs match
+# `docker compose up` published ports and `scripts/run_local.sh`.
+#
+#   Drill control plane : http://127.0.0.1:8000
+#   Target site         : https://127.0.0.1:8443   (canonical, switchable)
+#                         https://127.0.0.1:8444   (candidate chain reference)
+#                         https://127.0.0.1:8445   (current chain reference)
+# =============================================================================
+
+@drill = http://127.0.0.1:8000
+@site = https://127.0.0.1:8443
+
+### 0. Control-plane health
+# curl -sS http://127.0.0.1:8000/api/health
+GET {{drill}}/api/health
+
+### 0b. Reset the drill to the deterministic initial state (repeatable demo)
+# curl -sS -X POST http://127.0.0.1:8000/api/reset -H 'Content-Type: application/json' -d '{}'
+POST {{drill}}/api/reset
+Content-Type: application/json
+
+{}
+
+### 1. List the registered trust groups (old-only / new-only / both)
+# curl -sS http://127.0.0.1:8000/api/groups
+GET {{drill}}/api/groups
+
+### 1b. Combined state: web active chain + groups + recent audit
+# curl -sS http://127.0.0.1:8000/api/state
+GET {{drill}}/api/state
+
+### 2. Real TLS verification of BOTH chains for every group
+# curl -sS -X POST http://127.0.0.1:8000/api/probe \
+#   -H 'Content-Type: application/json' -d '{"chains":["current","candidate"]}'
+POST {{drill}}/api/probe
+Content-Type: application/json
+
+{
+  "chains": ["current", "candidate"]
+}
+
+### 2b. Probe only the candidate chain
+POST {{drill}}/api/probe
+Content-Type: application/json
+
+{
+  "chains": ["candidate"]
+}
+
+### 3. Attempt cutover BEFORE remediation -> expect HTTP 409 gate_failed
+# curl -sS -i -X POST http://127.0.0.1:8000/api/switch \
+#   -H 'Content-Type: application/json' -d '{}'
+POST {{drill}}/api/switch
+Content-Type: application/json
+
+{}
+
+### 4. During probing: give the old-only group the NEW root too (补齐新根)
+# curl -sS -X PUT http://127.0.0.1:8000/api/groups/old-only/trust \
+#   -H 'Content-Type: application/json' \
+#   -d '{"roots":["old","new"]}'
+PUT {{drill}}/api/groups/old-only/trust
+Content-Type: application/json
+
+{
+  "roots": ["old", "new"]
+}
+
+### 4b. Re-probe after the first remediation: candidate should be fully green,
+###     current still fails new-only until that group also gets the old root.
+POST {{drill}}/api/probe
+Content-Type: application/json
+
+{
+  "chains": ["current", "candidate"]
+}
+
+### 5. Remediate the new-only group as well (dual trust for both directions)
+PUT {{drill}}/api/groups/new-only/trust
+Content-Type: application/json
+
+{
+  "roots": ["old", "new"]
+}
+
+### 5b. Final pre-cutover verification: both chains x all registered groups green
+POST {{drill}}/api/probe
+Content-Type: application/json
+
+{
+  "chains": ["current", "candidate"]
+}
+
+### 6. Cutover: the gate runs the probe AGAIN at switch time; only if all pass
+###     does the web canonical listener reload the candidate chain.
+# curl -sS -X POST http://127.0.0.1:8000/api/switch \
+#   -H 'Content-Type: application/json' -d '{}'
+POST {{drill}}/api/switch
+Content-Type: application/json
+
+{}
+
+### 7. Verify the switched canonical endpoint with real curl + trust bundles
+###    (bundles are generated at ./pki/out/trust by pki/generate_pki.py)
+# curl -sS --cacert pki/out/trust/both.pem     https://127.0.0.1:8443/
+# curl -sS --cacert pki/out/trust/new-only.pem https://127.0.0.1:8443/healthz
+# curl -sS --cacert pki/out/trust/old-only.pem https://127.0.0.1:8443/healthz   # expected: verify failed
+GET {{site}}/healthz
+
+### 7b. Probe the canonical entry (now candidate) through the drill engine
+POST {{drill}}/api/probe
+Content-Type: application/json
+
+{
+  "chains": ["canonical"]
+}
+
+### 8. Rollback to the current chain (gated on the current chain)
+# curl -sS -X POST http://127.0.0.1:8000/api/rollback \
+#   -H 'Content-Type: application/json' -d '{}'
+POST {{drill}}/api/rollback
+Content-Type: application/json
+
+{}
+
+### 8b. Emergency forced rollback (records forced audit event)
+POST {{drill}}/api/rollback
+Content-Type: application/json
+
+{
+  "force": true
+}
+
+### 9. Audit trail and persisted probe reports
+# curl -sS 'http://127.0.0.1:8000/api/audit?limit=50'
+GET {{drill}}/api/audit?limit=50
+
+# curl -sS http://127.0.0.1:8000/api/probes
+GET {{drill}}/api/probes
+
+### 10. Register an extra client group (included in the cutover gate)
+# curl -sS -X POST http://127.0.0.1:8000/api/groups \
+#   -H 'Content-Type: application/json' \
+#   -d '{"id":"pos-v2","name":"POS 终端组 v2","roots":["old","new"],"description":"门店收银机"}'
+POST {{drill}}/api/groups
+Content-Type: application/json
+
+{
+  "id": "pos-v2",
+  "name": "POS 终端组 v2",
+  "roots": ["old", "new"],
+  "description": "门店收银机（演练登记的额外信任组）"
+}
+
+### 10b. Exclude a group from the cutover registry (then re-include with true)
+PATCH {{drill}}/api/groups/pos-v2
+Content-Type: application/json
+
+{
+  "registered": false
+}
+
+### 11. Restore a built-in group's default trust
+POST {{drill}}/api/groups/old-only/trust/reset

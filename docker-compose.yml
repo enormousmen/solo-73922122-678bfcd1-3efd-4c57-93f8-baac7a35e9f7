@@ -1,0 +1,84 @@
+# Root rotation drill — local Docker Compose stack.
+#
+#   pki-init : one-shot container that generates the two-root PKI into ./pki/out
+#   web      : the target HTTPS site (FastAPI + uvicorn), three TLS listeners
+#              8443 canonical (chain switchable) / 8444 candidate-ref / 8445 current-ref
+#   drill    : the FastAPI control plane on http://127.0.0.1:8000
+#
+# Demo:  ./demo/demo.sh   (or see demo/requests.http)
+
+name: root-rotation-drill
+
+services:
+  pki-init:
+    build:
+      context: ./pki
+    image: root-rotation-drill-pki:latest
+    container_name: rrd-pki-init
+    # The generator is the image ENTRYPOINT; args are its CLI flags.
+    command: ["--out", "/pki"]
+    volumes:
+      # Bind mount so the same PEM bundles are available on the host for
+      # curl/openssl checks and for the demo script.
+      - ./pki/out:/pki
+    restart: "no"
+
+  web:
+    build:
+      context: ./services/web
+    image: root-rotation-drill-web:latest
+    container_name: rrd-web
+    depends_on:
+      pki-init:
+        condition: service_completed_successfully
+    environment:
+      PKI_DIR: /pki
+      DRILL_ADMIN_TOKEN: ${DRILL_ADMIN_TOKEN:-drill-internal-token}
+      WEB_HOST: "0.0.0.0"
+      WEB_CANONICAL_PORT: "8443"
+      WEB_CURRENT_PORT: "8445"
+      WEB_CANDIDATE_PORT: "8444"
+      WEB_LOG_LEVEL: "info"
+    ports:
+      # Canonical site entry (chain changes after a successful cutover).
+      - "127.0.0.1:8443:8443"
+      # Fixed candidate-chain reference listener (pre-cutover verification).
+      - "127.0.0.1:8444:8444"
+      # Fixed current-chain reference listener (rollback verification).
+      - "127.0.0.1:8445:8445"
+    volumes:
+      - ./pki/out:/pki:ro
+    restart: unless-stopped
+
+  drill:
+    build:
+      context: ./services/drill
+    image: root-rotation-drill-drill:latest
+    container_name: rrd-drill
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      PKI_DIR: /pki
+      STATE_DIR: /data
+      DRILL_ADMIN_TOKEN: ${DRILL_ADMIN_TOKEN:-drill-internal-token}
+      # Service names on the compose network; the probe overrides SNI/hostname
+      # to site.local (present in every leaf SAN).
+      WEB_ADMIN_BASE: https://web:8443
+      TARGET_CURRENT_URL: https://web:8445
+      TARGET_CANDIDATE_URL: https://web:8444
+      TARGET_CANONICAL_URL: https://web:8443
+      TLS_SERVER_NAME: site.local
+      HANDSHAKE_TIMEOUT: "6"
+      DRILL_HOST: "0.0.0.0"
+      DRILL_PORT: "8000"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./pki/out:/pki:ro
+      # Persists group trust edits and the audit/probe history.
+      - drill-state:/data
+    restart: unless-stopped
+
+volumes:
+  drill-state:

@@ -1,0 +1,19 @@
+# Generated PKI material (created by pki/generate_pki.py or the pki-init service)
+/pki/out/
+
+# Local native-run state (trust edits, audit logs, probe reports, logs)
+/.drill-state/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local environment overrides
+.env
+
+# Editor / OS
+.DS_Store
