@@ -47,6 +47,29 @@ class RollbackRequest(BaseModel):
     force: bool = Field(default=False, description="Emergency rollback even if the gate reports failures")
 
 
+class OcspRevokeRequest(BaseModel):
+    cert: Optional[str] = Field(
+        default=None,
+        description="Certificate selector: chain id 'current'/'candidate', or the leaf serial (decimal/0xhex)",
+    )
+    serial: Optional[str] = Field(default=None, description="Explicit leaf serial number (decimal/0xhex)")
+    reason: str = Field(
+        default="unspecified",
+        description="OCSP/CRL reason: unspecified|key-compromise|ca-compromise|"
+        "affiliation-changed|superseded|cessation-of-operation|certificate-hold|"
+        "remove-from-crl|privilege-withdrawn|aa-compromise",
+    )
+    note: str = Field(default="", max_length=500, description="Optional operator note recorded with the revocation")
+
+
+class OcspFaultRequest(BaseModel):
+    chain: str = Field(..., description="Chain to inject a signing fault into: 'current' or 'candidate'")
+    fault: str = Field(
+        default="sign_error",
+        description="Fault to inject ('sign_error'); use 'none'/'clear' to remove the fault",
+    )
+
+
 def validate_chains(chains: List[str]) -> List[str]:
     if not chains:
         raise ValueError("at least one chain is required")

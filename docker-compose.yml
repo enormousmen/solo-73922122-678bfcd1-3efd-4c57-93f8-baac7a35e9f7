@@ -1,11 +1,15 @@
 # Root rotation drill — local Docker Compose stack.
 #
 #   pki-init : one-shot container that generates the two-root PKI into ./pki/out
+#              (including one OCSP responder certificate per intermediate CA)
 #   web      : the target HTTPS site (FastAPI + uvicorn), three TLS listeners
 #              8443 canonical (chain switchable) / 8444 candidate-ref / 8445 current-ref
 #   drill    : the FastAPI control plane on http://127.0.0.1:8000
+#              also hosts the OCSP responder at POST /ocsp (DER, SHA-1 CertID)
+#              and the operator revocation API at /api/ocsp/revoke
 #
-# Demo:  ./demo/demo.sh   (or see demo/requests.http)
+# Demo:  ./demo/demo.sh        (root-rotation story)
+#        ./demo/ocsp_demo.sh   (OpenSSL OCSP verify + revoke before/after)
 
 name: root-rotation-drill
 
@@ -70,6 +74,9 @@ services:
       TARGET_CANONICAL_URL: https://web:8443
       TLS_SERVER_NAME: site.local
       HANDSHAKE_TIMEOUT: "6"
+      # OCSP responses are cached as exact DER until this many seconds before
+      # nextUpdate; the self-test uses a short value to exercise expiry.
+      OCSP_TTL_SECONDS: "${OCSP_TTL_SECONDS:-300}"
       DRILL_HOST: "0.0.0.0"
       DRILL_PORT: "8000"
     ports:

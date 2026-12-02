@@ -17,18 +17,41 @@ Operator surface:
 * ``POST /api/rollback``             — gated return to the current chain
 * ``POST /api/reset``                — restore seed trust + current chain (demo repeatability)
 * ``GET  /api/audit``                — audit trail
+* ``POST /ocsp`` (``/api/ocsp``)     — raw DER OCSP request (single cert, SHA-1 CertID) -> DER response
+* ``POST /api/ocsp/revoke``          — operator revokes one of the two drill leaves (persisted)
+* ``GET  /api/ocsp/status``           — OCSP targets, revocations, cache and counters
+* ``GET  /api/ocsp/revocations``     — persisted revocation records
+* ``POST /api/ocsp/reset``           — clear OCSP revocations + response cache
+* ``POST /api/ocsp/fault``           — drill fault injection (signing failure -> tryLater)
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 
 from . import audit as audit_mod
 from .config import settings
-from .models import GroupCreate, ProbeRequest, RollbackRequest, SwitchRequest, TrustUpdate, validate_chains
+from .models import (
+    GroupCreate,
+    OcspFaultRequest,
+    OcspRevokeRequest,
+    ProbeRequest,
+    RollbackRequest,
+    SwitchRequest,
+    TrustUpdate,
+    validate_chains,
+)
+from .ocsp import (
+    OcspConfigError,
+    OcspNotFound,
+    OcspService,
+    error_response_der,
+    normalize_reason,
+    STATUS_TRY_LATER,
+)
 from .pkiman import PkiError, PkiManifest
 from .probe import run_probe
 from .trust import TrustRegistry, _normalize_roots
@@ -49,6 +72,20 @@ audit_log = audit_mod.AuditLog(settings.state_dir)
 probe_store = audit_mod.ProbeStore(settings.state_dir)
 web_admin = WebAdminClient(settings, pki) if pki is not None else None
 
+# OCSP responder.  Its PKI material (per-intermediate responder certs/keys) is
+# produced by pki/generate_pki.py; an older PKI directory without that material
+# leaves the service unavailable and the /ocsp endpoint answers tryLater.
+try:
+    ocsp_service: OcspService | None = (
+        OcspService(pki, settings.state_dir, ttl_seconds=settings.ocsp_ttl_seconds)
+        if pki is not None
+        else None
+    )
+    ocsp_error: str | None = None
+except (OcspConfigError, PkiError, OSError, ValueError) as exc:  # pragma: no cover - ordering
+    ocsp_service = None
+    ocsp_error = f"{type(exc).__name__}: {exc}"
+
 app = FastAPI(
     title="Root Rotation Drill — Control Plane",
     version="1.0.0",
@@ -63,6 +100,15 @@ def _require_pki() -> PkiManifest:
     if pki is None:
         raise HTTPException(status_code=503, detail=f"PKI unavailable: {pki_error}")
     return pki
+
+
+def _require_ocsp() -> OcspService:
+    if ocsp_service is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"OCSP responder unavailable: {ocsp_error or 'OCSP PKI material missing'}",
+        )
+    return ocsp_service
 
 
 def _group_or_404(gid: str) -> Dict[str, Any]:
@@ -100,14 +146,28 @@ def index() -> Dict[str, Any]:
             "POST /api/rollback",
             "POST /api/reset",
             "GET /api/audit",
+            "POST /ocsp (raw DER OCSP request; alias /api/ocsp)",
+            "POST /api/ocsp/revoke",
+            "GET /api/ocsp/status",
+            "GET /api/ocsp/revocations",
+            "POST /api/ocsp/reset",
+            "POST /api/ocsp/fault",
         ],
         "pki_available": pki is not None,
+        "ocsp_available": ocsp_service is not None,
+        "ocsp_error": ocsp_error,
     }
 
 
 @app.get("/api/health", tags=["meta"])
 def health() -> Dict[str, Any]:
-    return {"status": "ok", "service": "root-rotation-drill", "pki_available": pki is not None}
+    return {
+        "status": "ok",
+        "service": "root-rotation-drill",
+        "pki_available": pki is not None,
+        "ocsp_available": ocsp_service is not None,
+        "ocsp_error": ocsp_error,
+    }
 
 
 @app.get("/api/state", tags=["state"])
@@ -133,6 +193,7 @@ def state() -> Dict[str, Any]:
         "groups": groups,
         "registered_group_ids": [g["id"] for g in groups if g["registered"]],
         "audit_tail": audit_log.tail(limit=10),
+        "ocsp": ocsp_service.status() if ocsp_service is not None else {"available": False, "error": ocsp_error},
     }
 
 
@@ -387,18 +448,158 @@ def rollback(body: RollbackRequest = RollbackRequest()) -> Any:
 @app.post("/api/reset", tags=["meta"])
 def reset_drill() -> Dict[str, Any]:
     """Restore the three built-in groups to their seed trust sets and move the
-    canonical listener back to the current chain. Makes the demo repeatable."""
+    canonical listener back to the current chain. Makes the demo repeatable.
+    Also clears OCSP revocations, the OCSP DER cache and any injected faults."""
     groups = registry.reset_all()
     code, web_resp = web_admin.set_chain("current") if web_admin is not None else (0, {"error": "web client unavailable"})
-    audit_log.append("drill.reset", {"groups": [g["id"] for g in groups], "web_status_code": code})
+    ocsp_cleared = ocsp_service.reset_revocations() if ocsp_service is not None else 0
+    audit_log.append(
+        "drill.reset",
+        {
+            "groups": [g["id"] for g in groups],
+            "web_status_code": code,
+            "ocsp_revocations_cleared": ocsp_cleared,
+        },
+    )
     return {
         "reset": True,
         "groups": groups,
         "web": {"status_code": code, "response": web_resp},
-        "message": "演练已复位：三组信任回到初始状态，正式入口回到现行链。",
+        "ocsp": {"revocations_cleared": ocsp_cleared},
+        "message": "演练已复位：三组信任回到初始状态，正式入口回到现行链，OCSP 吊销状态与应答缓存已清空。",
     }
 
 
 @app.get("/api/audit", tags=["audit"])
 def get_audit(limit: int = 100) -> Dict[str, Any]:
     return {"events": audit_log.tail(limit), "count": len(audit_log.tail(limit))}
+
+
+# --------------------------------------------------------------------------- #
+# OCSP responder + operator revocation
+# --------------------------------------------------------------------------- #
+@app.post("/ocsp", tags=["ocsp"])
+@app.post("/api/ocsp", tags=["ocsp"])
+async def ocsp_respond(request: Request) -> Response:
+    """Raw DER OCSP request in -> DER OCSP response out.
+
+    The body is the exact ``OCSPRequest`` DER produced by e.g.
+    ``openssl ocsp -no_nonce -reqout`` (single CertID, SHA-1).  OCSP-level
+    errors (malformedRequest / unauthorized / tryLater) are returned as DER
+    with HTTP 200, per the OCSP-over-HTTP convention; only a completely
+    unavailable responder degrades to a tryLater body as well.
+    """
+    body = await request.body()
+    if ocsp_service is None:
+        return Response(
+            content=error_response_der(STATUS_TRY_LATER),
+            media_type="application/ocsp-response",
+            headers={"X-OCSP-Responder-Error": ocsp_error or "unavailable"},
+        )
+    der = ocsp_service.handle_request(body)
+    return Response(content=der, media_type="application/ocsp-response")
+
+
+@app.post("/api/ocsp/revoke", tags=["ocsp"])
+def ocsp_revoke(body: OcspRevokeRequest) -> Dict[str, Any]:
+    """Revoke one of the two drill leaf certificates.
+
+    Select the certificate with ``cert`` (``current``/``candidate`` chain id or
+    a leaf serial) or ``serial``.  Revocation is persisted; repeating the same
+    revocation returns the original ``revoked_at`` (first-revocation wins).
+    """
+    svc = _require_ocsp()
+    try:
+        reason = normalize_reason(body.reason)
+        target, record, already = svc.revoke(
+            cert=body.cert,
+            serial=body.serial,
+            reason=reason,
+            note=body.note,
+            actor="operator",
+        )
+    except OcspNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    audit_log.append(
+        "ocsp.revoke_repeat" if already else "ocsp.revoke",
+        {
+            "chain_id": target.chain_id,
+            "leaf_serial": target.leaf.serial_number,
+            "reason": record["reason"],
+            "revoked_at": record["revoked_at"],
+            "already_revoked": already,
+            "note": body.note,
+        },
+    )
+    return {
+        "revoked": True,
+        "already_revoked": already,
+        "message": (
+            f"证书 {target.chain_id}（serial={target.leaf.serial_number}）此前已吊销，沿用首次吊销时间 "
+            f"{record['revoked_at']}"
+            if already
+            else f"已吊销 {target.chain_id} 链叶证书（serial={target.leaf.serial_number}）；"
+            "下一次 OCSP 查询将返回 revoked 应答。"
+        ),
+        "certificate": target.public(),
+        "revocation": record,
+        "ocsp_cache": svc.status()["cache"].get(str(target.leaf.serial_number), {"cached": False}),
+    }
+
+
+@app.get("/api/ocsp/status", tags=["ocsp"])
+def ocsp_status() -> Dict[str, Any]:
+    """OCSP responder configuration, known certificates, revocations, cache."""
+    svc = _require_ocsp()
+    return svc.status()
+
+
+@app.get("/api/ocsp/revocations", tags=["ocsp"])
+def ocsp_list_revocations() -> Dict[str, Any]:
+    svc = _require_ocsp()
+    records = svc.revocations.list()
+    return {"revocations": records, "count": len(records)}
+
+
+@app.post("/api/ocsp/reset", tags=["ocsp"])
+def ocsp_reset() -> Dict[str, Any]:
+    """Clear all persisted OCSP revocations, the DER cache and fault switches."""
+    svc = _require_ocsp()
+    cleared = svc.reset_revocations()
+    audit_log.append("ocsp.reset", {"revocations_cleared": cleared})
+    return {"reset": True, "revocations_cleared": cleared, "message": "OCSP 吊销状态、应答缓存与故障注入已清空。"}
+
+
+@app.post("/api/ocsp/fault", tags=["ocsp"])
+def ocsp_fault(body: OcspFaultRequest) -> Dict[str, Any]:
+    """In-memory drill fault injection: force one chain's signing to fail.
+
+    With ``fault="sign_error"`` the affected chain answers OCSP ``tryLater``
+    while the other chain continues normally.  Use ``fault="none"`` to clear.
+    The switch is process-local and disappears on restart; it is a drill
+    control, not part of the OCSP protocol.
+    """
+    svc = _require_ocsp()
+    try:
+        svc.set_fault(body.chain, body.fault)
+    except OcspNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    active = body.fault not in ("none", "off", "clear", "")
+    audit_log.append(
+        "ocsp.fault_injected" if active else "ocsp.fault_cleared",
+        {"chain_id": body.chain, "fault": body.fault},
+    )
+    return {
+        "ok": True,
+        "chain_id": body.chain,
+        "fault": body.fault if active else None,
+        "faults": dict(svc._faults),
+        "message": (
+            f"已对 {body.chain} 链注入签发故障：该链 OCSP 查询将返回 tryLater，另一链不受影响。"
+            if active
+            else f"已清除 {body.chain} 链的故障注入。"
+        ),
+    }

@@ -39,6 +39,7 @@ class Settings:
     handshake_timeout: float
     host: str
     port: int
+    ocsp_ttl_seconds: float = 300.0
 
     def target_urls(self) -> dict[str, str]:
         return {
@@ -64,6 +65,7 @@ def load_settings() -> Settings:
         handshake_timeout=_env_float("HANDSHAKE_TIMEOUT", 6.0),
         host=_env("DRILL_HOST", "0.0.0.0"),
         port=_env_int("DRILL_PORT", 8000),
+        ocsp_ttl_seconds=_env_float("OCSP_TTL_SECONDS", 300.0),
     )
 
 

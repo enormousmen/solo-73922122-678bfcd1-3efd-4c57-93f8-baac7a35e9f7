@@ -166,3 +166,103 @@ Content-Type: application/json
 
 ### 11. Restore a built-in group's default trust
 POST {{drill}}/api/groups/old-only/trust/reset
+
+### ===========================================================================
+### OCSP revocation API (added with the OCSP responder)
+###
+### The responder is the drill control plane itself: POST /ocsp with the raw
+### DER OCSPRequest body (single CertID, SHA-1, no nonce) returns a DER
+### OCSPResponse signed by the chain's intermediate-authorized responder cert.
+### The guided OpenSSL + curl walkthrough is ./demo/ocsp_demo.sh (33 asserts).
+### ===========================================================================
+
+### 12. OCSP responder status: two known leaves, per-chain responder certs,
+###     persisted revocations, DER cache and counters
+# curl -sS http://127.0.0.1:8000/api/ocsp/status | python3 -m json.tool
+GET {{drill}}/api/ocsp/status
+
+### 13. Build a SHA-1/no-nonce DER request for the current-chain leaf with
+###     OpenSSL (writes /tmp/ocsp-current.der), then POST the raw DER:
+# openssl ocsp -no_nonce -sha1 -reqout /tmp/ocsp-current.der \
+#   -issuer pki/out/intermediates/old-intermediate.crt.pem \
+#   -cert   pki/out/leaf/site-current.crt.pem
+# curl -sS -X POST http://127.0.0.1:8000/ocsp \
+#   -H 'Content-Type: application/ocsp-request' \
+#   --data-binary @/tmp/ocsp-current.der -o /tmp/ocsp-current-before.der
+# openssl ocsp -respin /tmp/ocsp-current-before.der -text \
+#   -issuer pki/out/intermediates/old-intermediate.crt.pem \
+#   -cert   pki/out/leaf/site-current.crt.pem \
+#   -CAfile pki/out/roots/old-root.crt.pem \
+#   -verify_other pki/out/ocsp/ocsp-old-chain.pem
+# => "Response verify OK" and "site-current.crt.pem: good"
+
+### 14. Operator revokes the current-chain leaf (cert selector: chain id or serial)
+# curl -sS -X POST http://127.0.0.1:8000/api/ocsp/revoke \
+#   -H 'Content-Type: application/json' \
+#   -d '{"cert":"current","reason":"key-compromise","note":"requests.http demo"}'
+POST {{drill}}/api/ocsp/revoke
+Content-Type: application/json
+
+{
+  "cert": "current",
+  "reason": "key-compromise",
+  "note": "requests.http OCSP demo"
+}
+
+### 14b. Repeat the revocation: already_revoked=true and the first revoked_at
+###      is preserved. Selecting by serial works too:
+###      {"serial":"110281..."} (the decimal serial from /api/ocsp/status).
+POST {{drill}}/api/ocsp/revoke
+Content-Type: application/json
+
+{
+  "cert": "current",
+  "reason": "superseded"
+}
+
+### 15. Re-post the same DER request (or run the openssl one-liner in 13):
+###      the response now says Cert Status: revoked with the first revocation
+###      time/reason; the candidate-chain request still answers good.
+# curl -sS -X POST http://127.0.0.1:8000/ocsp \
+#   -H 'Content-Type: application/ocsp-request' \
+#   --data-binary @/tmp/ocsp-current.der -o /tmp/ocsp-current-after.der
+# openssl ocsp -respin /tmp/ocsp-current-after.der -text \
+#   -issuer pki/out/intermediates/old-intermediate.crt.pem \
+#   -cert   pki/out/leaf/site-current.crt.pem \
+#   -CAfile pki/out/roots/old-root.crt.pem \
+#   -verify_other pki/out/ocsp/ocsp-old-chain.pem
+#
+# Full OpenSSL client round-trip after revocation (prints revoked + verify OK):
+# openssl ocsp -no_nonce -text -url http://127.0.0.1:8000/ocsp \
+#   -issuer pki/out/intermediates/old-intermediate.crt.pem \
+#   -cert   pki/out/leaf/site-current.crt.pem \
+#   -CAfile pki/out/roots/old-root.crt.pem \
+#   -verify_other pki/out/ocsp/ocsp-old-chain.pem
+
+### 16. List persisted revocations (survive drill restart in STATE_DIR)
+GET {{drill}}/api/ocsp/revocations
+
+### 17. Drill fault injection: force the current chain's signing to fail;
+###      its OCSP answer becomes tryLater (status 3) while candidate stays good.
+POST {{drill}}/api/ocsp/fault
+Content-Type: application/json
+
+{
+  "chain": "current",
+  "fault": "sign_error"
+}
+
+### 17b. Clear the fault (the persisted revocation is served again)
+POST {{drill}}/api/ocsp/fault
+Content-Type: application/json
+
+{
+  "chain": "current",
+  "fault": "none"
+}
+
+### 18. Clear OCSP revocations + DER cache + faults (repeatable OCSP demo)
+POST {{drill}}/api/ocsp/reset
+Content-Type: application/json
+
+{}

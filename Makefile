@@ -5,7 +5,7 @@ PYTHON ?= python3
 VENV ?= .venv
 COMPOSE ?= docker compose
 
-.PHONY: help install pki up build down logs ps demo test e2e local-up local-down clean
+.PHONY: help install pki up build down logs ps demo ocsp-demo test e2e local-up local-down clean
 
 help:
 	@echo "Root-rotation drill targets:"
@@ -16,6 +16,7 @@ help:
 	@echo "  make logs        follow compose logs"
 	@echo "  make down        docker compose down"
 	@echo "  make demo        run demo/demo.sh against http://127.0.0.1:8000"
+	@echo "  make ocsp-demo   run demo/ocsp_demo.sh (OpenSSL OCSP verify + revoke before/after)"
 	@echo "  make test        run pytest tests"
 	@echo "  make e2e         run tests/e2e_check.py against a live stack"
 	@echo "  make local-up    start the stack natively via scripts/run_local.sh"
@@ -46,6 +47,9 @@ down:
 
 demo:
 	./demo/demo.sh
+
+ocsp-demo:
+	./demo/ocsp_demo.sh
 
 test:
 	$(PYTHON) -m pytest tests -q
